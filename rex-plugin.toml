@@ -1,0 +1,11 @@
+id = "revyl.revyl-rex"
+name = "Revyl"
+version = "0.1.0"
+description = "A Revyl cloud iPhone, Android device or Mac, live and touchable in a pane beside your agent."
+homepage = "https://revyl.com"
+license = "MIT"
+
+config = "rex/config.lua"
+
+[[build]]
+run = ["sh", "-c", "if xcrun --find swift >/dev/null 2>&1; then swift build --package-path pane -c release && cp pane/.build/release/revyl-rex-pane bin/; else echo 'No Swift: the device shows as terminal graphics.'; fi"]

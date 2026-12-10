@@ -1,0 +1,360 @@
+#!/bin/sh
+# revyl-rex: a Revyl cloud iPhone, Android device or Mac in a Rex pane, beside your agent.
+set -eu
+
+VERSION=0.1.0
+MCP_URL=https://backend.revyl.ai/api/v1/mcp
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/revyl-rex"
+sessions="$state_dir/sessions"
+share="${REVYL_REX_HOME:-$HOME/.local/share/revyl-rex}"
+bin_dir="$(cd "$(dirname "$0")" && pwd -P)"
+
+usage() {
+  cat <<'EOF'
+revyl-rex: a Revyl cloud device in a Rex pane, beside your agent.
+
+  revyl-rex open ios|android|mac   open a pane beside this one with a new cloud device (what agents run)
+  revyl-rex open SESSION_ID        open a pane beside this one showing a running session
+  revyl-rex ios|android [-- FLAGS] start a cloud iPhone or Android device and show it in this pane
+                                   (FLAGS go to 'revyl device start', such as --device-model "iPhone 17")
+  revyl-rex mac [--name NAME]      start a cloud Mac (a stopped persistent one with --name) and show it here
+  revyl-rex view [SESSION_ID]      show a running device here (default: the newest one revyl-rex started)
+  revyl-rex view --computer ID     show a running cloud Mac here
+  revyl-rex dev [-- FLAGS]         attach this folder's 'revyl dev' loop to the revyl-rex device and run it
+  revyl-rex replay [ID] [--public] open the session's replay and step list in a new Rex window
+  revyl-rex atlas [ID]             open the app's Atlas in a new Rex window, filtered to that session
+  revyl-rex web URL [TITLE]        show a Revyl web page in this pane
+  revyl-rex list                   the devices and Macs revyl-rex started, and their state
+  revyl-rex stop [ID | --all]      stop one, or all of yours (a persistent Mac keeps its disk)
+  revyl-rex mcp claude|codex       add Revyl's hosted MCP server to Claude Code or Codex
+  revyl-rex skill show             print the agent skill
+  revyl-rex doctor | update | version
+
+In the device pane: click to tap, drag to swipe, scroll to scroll, i to type (Esc stops),
+h home, r reconnect, q quit. Quitting the pane leaves the device running.
+EOF
+}
+
+say() { printf '%s\n' "$*" >&2; }
+die() {
+  say "revyl-rex: $*"
+  if [ -n "${REVYL_REX_PANE:-}" ] && [ -t 0 ]; then status error "$*"; printf 'Press Enter to close this pane. ' >&2; read -r _ || true; fi
+  exit 1
+}
+need_revyl() { command -v revyl >/dev/null 2>&1 || die "the revyl CLI is missing. Install it: curl -fsSL https://revyl.com/install.sh | sh"; }
+
+# OSC 7501 program status, so Rex shows a spinner on the tab while a device starts.
+status() {
+  [ -t 2 ] || return 0
+  if [ -n "${2:-}" ]; then
+    printf '\033]7501;state=%s:app=revyl:msg=%s\033\\' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')" >&2
+  else
+    printf '\033]7501;state=%s\033\\' "$1" >&2
+  fi
+}
+
+json_field() { # json_field KEY < json
+  tmp="$(mktemp)"; cat > "$tmp"
+  if command -v plutil >/dev/null 2>&1; then plutil -extract "$1" raw -o - "$tmp" 2>/dev/null || true
+  else python3 -c 'import json,sys; v=json.load(open(sys.argv[2])).get(sys.argv[1]); print(v if v is not None else "")' "$1" "$tmp" 2>/dev/null || true
+  fi
+  rm -f "$tmp"
+}
+
+record() { # record KIND ID PLATFORM
+  mkdir -p "$state_dir"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$PWD" "$(date +%s)" >> "$sessions"
+}
+
+forget() {
+  [ -f "$sessions" ] || return 0
+  tmp="$(mktemp)"; awk -F '\t' -v id="$1" '$2 != id' "$sessions" > "$tmp"; mv "$tmp" "$sessions"
+}
+
+newest() { # newest KIND [PLATFORM]
+  [ -f "$sessions" ] || return 0
+  awk -F '\t' -v k="$1" -v p="${2:-}" '$1 == k && (p == "" || $3 == p) { id = $2 } END { if (id) print id }' "$sessions"
+}
+
+kind_of() {
+  [ -f "$sessions" ] && awk -F '\t' -v id="$1" '$2 == id { k = $1 } END { print k }' "$sessions"
+}
+
+in_rex() { [ -n "${REX_BLOCK:-}" ]; }
+rex_cmd() { if [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/rex" ]; then echo "$REX_BIN_DIR/rex"; else command -v rex; fi; }
+
+pane_bin() {
+  [ "${REVYL_REX_VIEW:-live}" = terminal ] && return 1
+  [ "$(uname -s)" = Darwin ] || return 1
+  for p in "$bin_dir/revyl-rex-pane" "$HOME/.local/bin/revyl-rex-pane"; do
+    [ -x "$p" ] && { echo "$p"; return 0; }
+  done
+  return 1
+}
+
+# Opens a pane to the right of this one running revyl-rex ARGS. Focus stays here.
+open_pane() {
+  in_rex || die "not in a Rex pane. Run 'revyl-rex $*' in a pane yourself."
+  rex="$(rex_cmd)" || die "the rex command is missing"
+  self="$bin_dir/revyl-rex"
+  out="$("$rex" split --block "$REX_BLOCK" --split=right --ratio "${REVYL_REX_RATIO:-58}" --focus=false --label revyl --cwd "$PWD" -- "$self" "$@" 2>&1)" ||
+    die "could not open the pane: $out"
+  say "Opened a Revyl pane beside this one: revyl-rex $*"
+}
+
+# Opens a new Rex window named TITLE running revyl-rex ARGS, beside the agent's window.
+open_window() {
+  in_rex || die "not in a Rex pane. Run 'revyl-rex $*' in a pane yourself."
+  rex="$(rex_cmd)" || die "the rex command is missing"
+  title="$1"; shift
+  out="$("$rex" window new ${REX_SESSION:+-s "$REX_SESSION"} --cwd "$PWD" "$title" -- "$bin_dir/revyl-rex" "$@" 2>&1)" ||
+    die "could not open the window: $out"
+  say "Opened $title in a new Rex window."
+}
+
+show_web() { # show_web URL TITLE
+  if in_rex && [ -z "${REVYL_REX_PANE:-}" ]; then open_window "$2" web "$1" "$2"; return; fi
+  cmd_web "$1" "$2"
+}
+
+cmd_web() {
+  [ -n "${1:-}" ] || die "usage: revyl-rex web URL [TITLE]"
+  if p="$(pane_bin)"; then exec "$p" --url "$1" --title "${2:-Revyl}"; fi
+  say "$1"
+  command -v open >/dev/null 2>&1 && exec open "$1"
+}
+
+session_or_newest() {
+  id="${1:-$(newest device)}"
+  [ -n "$id" ] || die "no device session: pass a session ID, or start one with revyl-rex open ios"
+  echo "$id"
+}
+
+cmd_replay() {
+  need_revyl
+  public=""; id=""
+  for a in "$@"; do case "$a" in --public) public=1 ;; *) id="$a" ;; esac; done
+  id="$(session_or_newest "$id")"
+  if [ -n "$public" ]; then
+    url="$(revyl session share "$id" --expires 24h --json | json_field shareable_link)"
+  else
+    url="$(revyl device report --session-id "$id" --json --no-steps | json_field report_url)"
+  fi
+  [ -n "$url" ] || die "no replay for session $id yet"
+  show_web "$url" "Session replay"
+}
+
+cmd_atlas() {
+  need_revyl
+  id="$(session_or_newest "${1:-}")"
+  report=""
+  app="$(revyl device info -s "$id" --json 2>/dev/null | json_field app_id)"
+  if [ -n "$app" ]; then
+    report="$(revyl device report --session-id "$id" --json --no-steps | json_field id)"
+  else
+    app="$(awk '/app_id:/ { print $2; exit }' .revyl/config.yaml 2>/dev/null)"
+    [ -n "$app" ] || die "no app for session $id: start the device from the app's folder"
+    say "session $id has no app, so Atlas shows the whole app map"
+  fi
+  base="${REVYL_APP_URL:-https://app.revyl.ai}"
+  show_web "$base/apps/$app/atlas?branchId=all&view=grid${report:+&reportId=$report}" "Atlas"
+}
+
+view_device() {
+  id="$1"
+  if p="$(pane_bin)"; then exec "$p" --session "$id"; fi
+  exec revyl device view --terminal --session-id "$id"
+}
+
+view_computer() {
+  id="$1"
+  if p="$(pane_bin)"; then exec "$p" --computer "$id"; fi
+  exec revyl computer view "$id" --terminal
+}
+
+start_device() { # start_device PLATFORM [FLAGS...]; prints the session id
+  platform="$1"; shift
+  need_revyl
+  status working "Starting a cloud $platform device"
+  say "Starting a cloud $( [ "$platform" = ios ] && echo iPhone || echo Android device )..."
+  out="$(revyl device start --platform "$platform" --computer none --open=false --json "$@")" || { status error "The device did not start"; die "revyl device start failed"; }
+  id="$(printf '%s' "$out" | json_field session_id)"
+  [ -n "$id" ] || die "revyl device start printed no session_id"
+  record device "$id" "$platform"
+  echo "$id"
+}
+
+cmd_device() {
+  platform="$1"; shift
+  [ "${1:-}" = "--" ] && shift
+  id="$(start_device "$platform" "$@")"
+  view_device "$id"
+}
+
+cmd_mac() {
+  need_revyl
+  name=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="$2"; shift 2 ;;
+      --name=*) name="${1#--name=}"; shift ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  status working "Starting a cloud Mac"
+  if [ -n "$name" ] && revyl computer get "$name" --json >/dev/null 2>&1; then
+    say "Starting the cloud Mac $name..."
+    revyl computer start "$name" --wait >/dev/null 2>&1 || true
+    id="$(revyl computer get "$name" --json | json_field computer_session_id)"
+  elif [ -n "$name" ]; then
+    say "Creating the persistent cloud Mac $name..."
+    id="$(revyl computer create --persistent --name "$name" --display "${REVYL_REX_MAC_DISPLAY:-1920x1080}" --session-profile none --wait --json "$@" | json_field computer_session_id)"
+  else
+    say "Starting a cloud Mac..."
+    id="$(revyl computer create --display "${REVYL_REX_MAC_DISPLAY:-1920x1080}" --session-profile none --wait --json "$@" | json_field computer_session_id)"
+  fi
+  [ -n "$id" ] || { status error "The cloud Mac did not start"; die "the cloud Mac did not start"; }
+  forget "$id"; record computer "$id" macos
+  view_computer "$id"
+}
+
+cmd_open() {
+  [ $# -ge 1 ] || die "usage: revyl-rex open ios|android|mac|SESSION_ID"
+  case "$1" in
+    ios|iphone) shift; open_pane ios "$@" ;;
+    android) shift; open_pane android "$@" ;;
+    mac) shift; open_pane mac "$@" ;;
+    *) if [ "$(kind_of "$1")" = computer ]; then open_pane view --computer "$1"; else open_pane view "$1"; fi ;;
+  esac
+}
+
+cmd_view() {
+  need_revyl
+  case "${1:-}" in
+    --computer) [ -n "${2:-}" ] || die "usage: revyl-rex view --computer ID"; view_computer "$2" ;;
+    "") id="$(newest device)"; [ -n "$id" ] || die "no device yet. Start one: revyl-rex open ios"; view_device "$id" ;;
+    *) if [ "$(kind_of "$1")" = computer ]; then view_computer "$1"; else view_device "$1"; fi ;;
+  esac
+}
+
+cmd_dev() {
+  need_revyl
+  [ "${1:-}" = "--" ] && shift
+  platform="${REVYL_REX_PLATFORM:-ios}"
+  id="$(newest device "$platform")"
+  if [ -z "$id" ] || ! revyl device list --json 2>/dev/null | grep -q "\"$id\""; then
+    [ -n "$id" ] && forget "$id"
+    id="$(start_device "$platform")"
+    if in_rex; then open_pane view "$id" || true; fi
+  fi
+  say "Attaching revyl dev in $PWD to the cloud device..."
+  [ -f .revyl/config.yaml ] || die "no .revyl/config.yaml in $PWD; run revyl init or cd to your app first"
+  context="rex-$(printf '%s' "$id" | cut -c1-8)"
+  revyl dev attach "$id" --context "$context" >/dev/null || die "revyl dev attach failed"
+  status working "revyl dev"
+  exec revyl dev --context "$context" --no-open "$@"
+}
+
+cmd_list() {
+  [ -s "$sessions" ] || { say "revyl-rex has started nothing yet."; return 0; }
+  need_revyl
+  live="$(revyl device list --json 2>/dev/null || echo '[]')"
+  while IFS="$(printf '\t')" read -r kind id platform dir _; do
+    if [ "$kind" = computer ]; then
+      st="$(revyl computer get "$id" --json 2>/dev/null | json_field state)"
+    else
+      if printf '%s' "$live" | grep -q "\"$id\""; then st=running; else st=ended; fi
+    fi
+    printf '%-8s %-8s %-36s %-8s %s\n' "$kind" "$platform" "$id" "${st:-unknown}" "$dir"
+  done < "$sessions"
+}
+
+cmd_stop() {
+  need_revyl
+  [ -s "$sessions" ] || { say "Nothing to stop."; return 0; }
+  target="${1:---all}"
+  tmp="$(mktemp)"; cp "$sessions" "$tmp"
+  while IFS="$(printf '\t')" read -r kind id platform dir _; do
+    [ "$target" = --all ] || [ "$target" = "$id" ] || continue
+    if [ "$kind" = computer ]; then
+      say "Stopping cloud Mac $id"
+      revyl computer stop "$id" >/dev/null 2>&1 || say "  (it may already be stopped)"
+    else
+      say "Stopping $platform device $id"
+      revyl device stop --session-id "$id" >/dev/null 2>&1 || say "  (it may already be stopped)"
+    fi
+    forget "$id"
+  done < "$tmp"
+  rm -f "$tmp"
+}
+
+cmd_mcp() {
+  host="${1:-}"; auth="key"; [ "${2:-}" = "--oauth" ] && auth=oauth
+  [ -z "${REVYL_API_KEY:-}" ] && auth=oauth
+  case "$host" in
+    claude)
+      command -v claude >/dev/null 2>&1 || die "Claude Code is not installed"
+      if [ "$auth" = key ]; then
+        claude mcp add-json --scope user revyl-workspace '{"type":"http","url":"'"$MCP_URL"'","headers":{"Authorization":"Bearer ${REVYL_API_KEY}"}}'
+        say "Added revyl-workspace to Claude Code. It reads REVYL_API_KEY from the environment when Claude Code starts."
+      else
+        claude mcp add --scope user --transport http revyl-workspace "$MCP_URL"
+        say "Added revyl-workspace to Claude Code. In Claude Code, run /mcp, choose revyl-workspace, and Authenticate."
+      fi ;;
+    codex)
+      command -v codex >/dev/null 2>&1 || die "Codex is not installed"
+      if [ "$auth" = key ]; then
+        codex mcp add revyl-workspace --url "$MCP_URL" --bearer-token-env-var REVYL_API_KEY
+      else
+        codex mcp add revyl-workspace --url "$MCP_URL" && codex mcp login revyl-workspace
+      fi ;;
+    *) die "usage: revyl-rex mcp claude|codex [--oauth]" ;;
+  esac
+}
+
+cmd_doctor() {
+  ok() { printf 'ok    %s\n' "$*"; }
+  bad() { printf 'FAIL  %s\n' "$*"; failed=1; }
+  failed=0
+  if command -v revyl >/dev/null 2>&1; then ok "revyl $(revyl version 2>/dev/null | awk '/Version:/ {print $2; exit}')"; else bad "revyl CLI missing: curl -fsSL https://revyl.com/install.sh | sh"; fi
+  if [ -n "${REVYL_API_KEY:-}" ] || [ -f "$HOME/.revyl/credentials.json" ]; then ok "Revyl credentials"; else bad "no Revyl credentials: run 'revyl auth login' or set REVYL_API_KEY"; fi
+  if r="$(rex_cmd)"; then ok "rex $("$r" version 2>/dev/null | head -1 | awk '{print $2}')"; else bad "rex missing"; fi
+  if p="$(pane_bin)"; then ok "live pane $("$p" --version)"; else printf 'warn  no live pane: the device shows as terminal graphics (revyl device view --terminal)\n'; fi
+  cfg="${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua"
+  if grep -qs 'revyl-rex' "$cfg"; then ok "Rex actions loaded from $cfg"; else printf 'warn  %s does not load revyl-rex; run the installer again\n' "$cfg"; fi
+  for d in "$HOME/.claude/skills/revyl-rex" "$HOME/.agents/skills/revyl-rex"; do [ -f "$d/SKILL.md" ] && ok "skill $d"; done
+  return $failed
+}
+
+cmd_update() {
+  src="$share/src"
+  [ -d "$src" ] || die "no installed copy at $src; run the installer again"
+  if [ -d "$src/.git" ]; then
+    git -C "$src" pull --ff-only --quiet || die "git pull failed in $src"
+  fi
+  exec sh "$src/install.sh" --from "$src"
+}
+
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  ios|iphone) cmd_device ios "$@" ;;
+  android) cmd_device android "$@" ;;
+  mac) cmd_mac "$@" ;;
+  open|run) cmd_open "$@" ;;
+  view) cmd_view "$@" ;;
+  dev) cmd_dev "$@" ;;
+  replay) cmd_replay "$@" ;;
+  atlas) cmd_atlas "$@" ;;
+  web) cmd_web "$@" ;;
+  list|ls) cmd_list ;;
+  stop) cmd_stop "$@" ;;
+  mcp) cmd_mcp "$@" ;;
+  skill) [ "${1:-show}" = show ] || die "usage: revyl-rex skill show"; cat "$share/src/skills/revyl-rex/SKILL.md" 2>/dev/null || cat "$bin_dir/../skills/revyl-rex/SKILL.md" ;;
+  doctor) cmd_doctor ;;
+  update) cmd_update ;;
+  version|--version) echo "revyl-rex $VERSION" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac
