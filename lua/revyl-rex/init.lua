@@ -4,9 +4,9 @@
 -- the pane. This module adds the actions that open that pane, attach revyl dev, and stop
 -- what you started.
 --
--- In ~/.config/rex/init.lua (the installer adds this line):
+-- In ~/.config/rex/init.lua (the installer adds this line, with your home folder):
 --
---   dofile(os.getenv("HOME") .. "/.local/share/revyl-rex/src/lua/revyl-rex/init.lua").setup{}
+--   dofile("/Users/you/.local/share/revyl-rex/src/lua/revyl-rex/init.lua").setup{}
 --
 -- With Amber:  { "RevylAI/revyl-rex", opts = {} }
 -- With rexd:   rexd install RevylAI/revyl-rex

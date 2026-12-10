@@ -54,8 +54,15 @@ cp "$src/bin/revyl-rex" "$bin/revyl-rex.new" && chmod +x "$bin/revyl-rex.new" &&
 chmod +x "$src/bin/revyl-rex"
 [ -x "$bin/revyl-rex-pane" ] && ln -sf "$bin/revyl-rex-pane" "$src/bin/revyl-rex-pane"
 
+# Edit the init.lua the running Rex server reads, which can differ from $HOME's
+# when Rex was started with another HOME.
+if [ -z "${REX_CONFIG:-}" ] && command -v rex >/dev/null 2>&1; then
+  served="$(rex keymap --json --autostart=false 2>/dev/null | tr -d '\n' | sed -n 's/.*"config": *{[^}]*"path": *"\([^"]*\)".*/\1/p')"
+  [ -n "$served" ] && config_file="$served"
+fi
+
 rex_note=""
-line='dofile(os.getenv("HOME") .. "/.local/share/revyl-rex/src/lua/revyl-rex/init.lua").setup{}'
+line="dofile(\"$src/lua/revyl-rex/init.lua\").setup{}"
 if [ "${REVYL_REX_NO_CONFIG:-}" = 1 ]; then
   rex_note="Skipped Rex config. Load it yourself: $line"
 elif [ -d "$(dirname "$config_file")" ] || command -v rex >/dev/null 2>&1; then
