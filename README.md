@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/RevylAI/revyl-rex/main/install.sh |
 revyl-rex doctor
 ```
 
-Or with [rexd](https://github.com/superlogical/rexd): `rexd install RevylAI/revyl-rex`. From a checkout: `sh install.sh`.
+Or with [rexd](https://github.com/tornikegomareli/rexd): `rexd install RevylAI/revyl-rex`. From a checkout: `sh install.sh`.
 
 `install.sh` copies the plugin to `~/.local/share/revyl-rex`, builds the pane into `~/.local/bin/revyl-rex-pane`, installs `~/.local/bin/revyl-rex`, adds one `setup{}` line to `~/.config/rex/init.lua` (reverted if `rex config check` fails) and copies the skill to `~/.claude/skills` and `~/.agents/skills` when those exist. `revyl-rex update` reinstalls. With rexd, `rex-plugin.toml` is the manifest instead.
 
