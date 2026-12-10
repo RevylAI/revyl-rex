@@ -15,8 +15,10 @@ final class WebPanel: NSPanel {
 /// A Revyl web page (session replay, Atlas) over a Rex pane. The pages share one persistent
 /// sign-in, kept only for revyl-rex, so the person signs in to Revyl once.
 @MainActor
-final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     static let store = UUID(uuidString: "7D3F2A9E-0B6C-4E1A-9C55-2F4E8B1D6A30")!
+    static let maxReconnects = 5
+    static let stallSeconds = 20.0
 
     let url: URL
     let title: String
@@ -29,6 +31,12 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
     var signals: [DispatchSourceSignal] = []
     var state = "loading"
     var quitting = false
+    /// How many times this pane has relaunched to reach the screen since it last showed it.
+    var reconnects = Int(ProcessInfo.processInfo.environment["REVYL_REX_RECONNECTS"] ?? "") ?? 0
+    var connectingSince: Date?
+    var reconnecting = false
+    var gaveUp = false
+    var shownLive = false
 
     init(url: URL, title: String, stream: [String]? = nil) throws {
         self.url = url
@@ -52,6 +60,7 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         panel.contentView = web
         web.navigationDelegate = self
         web.uiDelegate = self
+        config.userContentController.add(self, name: "revylRex")
         web.allowsBackForwardNavigationGestures = true
     }
 
@@ -72,7 +81,116 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         rex?.setLabel(title)
         Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [unowned self] _ in follow() }
         web.load(URLRequest(url: url))
+        if stream != nil {
+            Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [unowned self] _ in checkScreen() }
+        }
         redraw()
+    }
+
+    /// What the workspace page shows for a cloud Mac's screen.
+    static let screenProbe = """
+    (() => {
+      if ([...document.querySelectorAll('video')].some(v => v.videoWidth > 0 && v.readyState >= 2)) return 'live';
+      const text = document.body ? document.body.innerText : '';
+      if (text.includes('Screen not connected')) return /can't play|stopped sharing/.test(text) ? 'other' : 'failed';
+      return text.includes('Connecting to screen') ? 'connecting' : 'other';
+    })()
+    """
+
+    /// A cloud Mac's screen can fail to connect on one network connection and connect at once on
+    /// a new one (Revyl's realtime bridge), and a reload reuses the connection. So when the page
+    /// stalls on "Connecting to screen" or gives up, the pane relaunches itself, which opens new
+    /// connections, with a growing delay and a bounded number of attempts.
+    func checkScreen() {
+        guard !reconnecting, !gaveUp, state == "ready" else { return }
+        web.evaluateJavaScript(Self.screenProbe) { [weak self] result, _ in
+            guard let self, let screen = result as? String else { return }
+            switch screen {
+            case "live":
+                connectingSince = nil
+                if !shownLive {
+                    shownLive = true
+                    paneLog("screen live after \(reconnects) reconnect(s)")
+                }
+                if reconnects > 0 {
+                    reconnects = 0
+                    setenv("REVYL_REX_RECONNECTS", "0", 1)
+                    pane.status("idle", title)
+                }
+            case "connecting":
+                let since = connectingSince ?? Date()
+                connectingSince = since
+                if Date().timeIntervalSince(since) > Self.stallSeconds { reconnect(because: "stalled on Connecting to screen") }
+            case "failed":
+                reconnect(because: "Screen not connected")
+            default:
+                connectingSince = nil
+            }
+        }
+    }
+
+    func reconnect(because reason: String) {
+        guard reconnects < Self.maxReconnects else { return giveUp(reason) }
+        reconnecting = true
+        let delay = min(16.0, pow(2.0, Double(reconnects)))
+        paneLog("reconnect \(reconnects + 1)/\(Self.maxReconnects) in \(Int(delay))s: \(reason)")
+        pane.status("working", "Reconnecting to the screen (\(reconnects + 1) of \(Self.maxReconnects))")
+        state = "Reconnecting to the screen, attempt \(reconnects + 1) of \(Self.maxReconnects)…"
+        redraw()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !quitting else { return }
+            relaunch(reconnects: reconnects + 1)
+        }
+    }
+
+    func giveUp(_ reason: String) {
+        gaveUp = true
+        paneLog("gave up after \(reconnects) reconnect(s): \(reason)")
+        pane.status("error", "Couldn't connect to the screen")
+        state = "Couldn't connect to the screen after \(reconnects) reconnects. Press r or click Retry."
+        let message = "Couldn't connect to the cloud Mac's screen after \(reconnects) attempts."
+        web.evaluateJavaScript("""
+        (() => {
+          document.getElementById('revyl-rex-retry')?.remove();
+          const box = document.createElement('div');
+          box.id = 'revyl-rex-retry';
+          box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;background:rgba(250,250,251,.96);font:15px -apple-system,system-ui,sans-serif;color:#16131F;text-align:center;padding:24px';
+          const text = document.createElement('div');
+          text.textContent = \(Self.jsString(message));
+          const hint = document.createElement('div');
+          hint.textContent = 'Revyl could not open a connection to it. Retry opens a new one.';
+          hint.style.color = '#6E6A80';
+          const button = document.createElement('button');
+          button.textContent = 'Retry';
+          button.style.cssText = 'font:600 15px -apple-system,system-ui,sans-serif;padding:9px 22px;border-radius:8px;border:0;background:#16131F;color:#fff;cursor:pointer';
+          button.onclick = () => window.webkit.messageHandlers.revylRex.postMessage('retry');
+          box.append(text, hint, button);
+          document.body.append(box);
+        })()
+        """)
+        redraw()
+    }
+
+    static func jsString(_ s: String) -> String {
+        let data = try? JSONSerialization.data(withJSONObject: [s])
+        return data.flatMap { String(data: $0, encoding: .utf8) }.map { String($0.dropFirst().dropLast()) } ?? "''"
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.body as? String == "retry" { paneLog("retry pressed"); relaunch(reconnects: 0) }
+    }
+
+    /// Starts this pane again in place, so its page gets new network connections.
+    func relaunch(reconnects count: Int) {
+        guard let stream else { return }
+        panel.orderOut(nil)
+        rex?.stop()
+        pane.restore()
+        setenv("REVYL_REX_RECONNECTS", String(count), 1)
+        let path = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        var cargs = ([path] + stream).map { strdup($0) } + [nil]
+        execv(path, &cargs)
+        fail("could not relaunch the pane")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -99,7 +217,7 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         guard case .char(let c) = k else { return }
         switch c {
         case "q": quit()
-        case "r": web.reload()
+        case "r": if stream != nil { paneLog("r pressed"); relaunch(reconnects: 0) } else { web.reload() }
         case "b": web.goBack()
         case "o": if let current = web.url { NSWorkspace.shared.open(Self.dashboardURL(current)) }
         case "s": if stream != nil { switchToStream() }
@@ -128,7 +246,7 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
 
     func redraw() {
         let lines = state == "ready" ? [] : ["", title, "", state == "loading" ? "Loading…" : state]
-        let keys = stream == nil ? "r reload · b back · o open in browser · q quit" : "s stream only · r reload · b back · o open in browser · q quit"
+        let keys = stream == nil ? "r reload · b back · o open in browser · q quit" : "s stream only · r reconnect · b back · o open in browser · q quit"
         pane.draw(lines: lines, status: "\(title) · \(keys)")
     }
 
@@ -162,3 +280,24 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
     }
 }
 
+
+/// One line per reconnect event in revyl-rex's state directory, so a stuck screen can be traced.
+func paneLog(_ line: String) {
+    debug(line)
+    let env = ProcessInfo.processInfo.environment
+    let dir = env["XDG_STATE_HOME"].map { $0 + "/revyl-rex" } ?? NSHomeDirectory() + "/.local/state/revyl-rex"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let path = dir + "/pane.log"
+    if let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int, size > 256_000 {
+        try? FileManager.default.removeItem(atPath: path)
+    }
+    let id = CommandLine.arguments.dropFirst().last.map { String($0.prefix(8)) } ?? "-"
+    let oneLine = line.replacingOccurrences(of: #"https?://\S+"#, with: "<url>", options: .regularExpression)
+        .split(whereSeparator: \.isNewline).joined(separator: " ").prefix(160)
+    let text = "\(ISO8601DateFormatter().string(from: Date())) \(id) \(oneLine)\n"
+    if let handle = FileHandle(forWritingAtPath: path) {
+        handle.seekToEndOfFile(); handle.write(Data(text.utf8)); try? handle.close()
+    } else {
+        FileManager.default.createFile(atPath: path, contents: Data(text.utf8))
+    }
+}

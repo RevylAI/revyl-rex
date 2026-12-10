@@ -1,6 +1,6 @@
 import AppKit
 
-let version = "0.1.2"
+let version = "0.1.3"
 
 let usage = """
 usage: revyl-rex-pane --session SESSION_ID     a cloud iPhone or Android device session
@@ -9,7 +9,7 @@ usage: revyl-rex-pane --session SESSION_ID     a cloud iPhone or Android device 
 
 Shows the session in Revyl's own workspace view over this Rex pane: the live device and its
 controls, and the recording once the session ends. Sign in to Revyl in the pane once. In the
-pane: s switches to the bare stream (no sign-in), r reloads, b goes back, o opens the page
+pane: s switches to the bare stream (no sign-in), r reconnects, b goes back, o opens the page
 in your browser, q quits. REVYL_REX_VIEW=stream starts with the bare stream, where a click
 taps, a drag swipes, i types (Esc stops), h goes home and r reconnects. The device keeps
 running after you quit; stop it with 'revyl-rex stop'.
@@ -65,6 +65,9 @@ final class App: NSObject, NSApplicationDelegate {
     var stalledSince: Date?
     var note: (String, Date)?
     var quitting = false
+    var reconnects = Int(ProcessInfo.processInfo.environment["REVYL_REX_RECONNECTS"] ?? "") ?? 0
+    var retryPending = false
+    var gaveUp = false
 
     init(target: Target) throws {
         self.target = target
@@ -92,14 +95,19 @@ final class App: NSObject, NSApplicationDelegate {
         overlay.onState = { [unowned self] state in
             streamState = state
             overlay.live = state == "connected"
-            if state == "connected" { pane.status("idle", "Live: \(target.title)") }
-            if state == "failed" || state == "disconnected" { reconnect(after: 2) }
+            if state == "connected" {
+                pane.status("idle", "Live: \(target.title)")
+                if reconnects > 0 { paneLog("stream live after \(reconnects) reconnect(s)") }
+                reconnects = 0
+                setenv("REVYL_REX_RECONNECTS", "0", 1)
+            }
+            if state == "failed" || state == "disconnected" || state.hasPrefix("error") { retry(because: state) }
             redraw()
         }
         overlay.onFrames = { [unowned self] frames in
             if frames > lastFrames { stalledSince = nil } else if streamState == "connected" { stalledSince = stalledSince ?? Date() }
             lastFrames = frames
-            if let since = stalledSince, Date().timeIntervalSince(since) > 8 { stalledSince = nil; reconnect(after: 0) }
+            if let since = stalledSince, Date().timeIntervalSince(since) > 8 { stalledSince = nil; retry(because: "no frames for 8 s") }
         }
         rex?.onChange = { [unowned self] in follow() }
         rex?.start()
@@ -151,22 +159,47 @@ final class App: NSObject, NSApplicationDelegate {
         redraw()
     }
 
-    func reconnect(after seconds: Double) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            guard let self, !quitting, streamState != "ended" else { return }
-            Task {
-                _ = try? await self.target.refresh()
-                self.overlay.whepURL = self.target.whep
-                self.overlay.iceServers = await api.iceServers()
-                self.overlay.play()
-            }
+    /// A failed stream can keep failing on the connection it used, so each retry relaunches the
+    /// pane, which opens new connections, with a growing delay and a bounded number of attempts.
+    func retry(because reason: String) {
+        guard !retryPending, !gaveUp, !quitting, streamState != "ended" else { return }
+        guard reconnects < 5 else {
+            gaveUp = true
+            paneLog("stream gave up after \(reconnects) reconnect(s): \(reason)")
+            overlay.stopStream()
+            overlay.panel.orderOut(nil)
+            pane.status("error", "Couldn't connect to the screen")
+            redraw()
+            return
         }
+        retryPending = true
+        let delay = min(16.0, pow(2.0, Double(reconnects)))
+        paneLog("stream reconnect \(reconnects + 1)/5 in \(Int(delay))s: \(reason)")
+        note = ("reconnecting (\(reconnects + 1) of 5)", Date().addingTimeInterval(delay))
+        redraw()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !quitting, streamState != "ended" else { return }
+            relaunch(reconnects: reconnects + 1)
+        }
+    }
+
+    func relaunch(reconnects count: Int) {
+        overlay.stopStream()
+        overlay.panel.orderOut(nil)
+        rex?.stop()
+        pane.restore()
+        setenv("REVYL_REX_VIEW", "stream", 1)
+        setenv("REVYL_REX_RECONNECTS", String(count), 1)
+        let path = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        var cargs = ([path] + Array(CommandLine.arguments.dropFirst())).map { strdup($0) } + [nil]
+        execv(path, &cargs)
+        fail("could not relaunch the pane")
     }
 
     // MARK: Placement
 
     func follow() {
-        guard let rex, rex.placement.shown, streamState != "ended", let window = rex.window() else {
+        guard let rex, rex.placement.shown, streamState != "ended", !gaveUp, let window = rex.window() else {
             if overlay.panel.isVisible { overlay.panel.orderOut(nil) }
             return
         }
@@ -242,7 +275,7 @@ final class App: NSObject, NSApplicationDelegate {
         case "q": quit()
         case "i": typing = true
         case "h": perform { try await self.target.home(); return "home" }
-        case "r": note = ("reconnecting", Date()); reconnect(after: 0)
+        case "r": paneLog("r pressed"); relaunch(reconnects: 0)
         default: break
         }
         redraw()
@@ -260,6 +293,8 @@ final class App: NSObject, NSApplicationDelegate {
         var lines: [String] = []
         if streamState == "ended" {
             lines = ["", "The cloud device session ended.", "", "Start another with revyl-rex ios, android or mac.", "Press q to close this pane."]
+        } else if gaveUp {
+            lines = ["", "Couldn't connect to the screen after \(reconnects) attempts.", "", "Press r to retry with a new connection, or q to close this pane."]
         } else if overlay.videoSize == .zero {
             lines = ["", "Revyl", "", target.title.isEmpty ? "Waiting for the cloud device…" : target.title, "Stream: \(streamState)"]
             if let note { lines.append(note.0) }

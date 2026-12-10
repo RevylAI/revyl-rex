@@ -2,7 +2,7 @@
 # revyl-rex: a Revyl cloud iPhone, Android device or Mac in a Rex pane, beside your agent.
 set -eu
 
-VERSION=0.1.2
+VERSION=0.1.3
 MCP_URL=https://backend.revyl.ai/api/v1/mcp
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/revyl-rex"
 sessions="$state_dir/sessions"
@@ -53,10 +53,14 @@ status() {
   fi
 }
 
-json_field() { # json_field KEY < json
+json_field() { # json_field KEY[.KEY...] < json
   tmp="$(mktemp)"; cat > "$tmp"
   if command -v plutil >/dev/null 2>&1; then plutil -extract "$1" raw -o - "$tmp" 2>/dev/null || true
-  else python3 -c 'import json,sys; v=json.load(open(sys.argv[2])).get(sys.argv[1]); print(v if v is not None else "")' "$1" "$tmp" 2>/dev/null || true
+  else python3 -c '
+import json, sys
+v = json.load(open(sys.argv[2]))
+for k in sys.argv[1].split("."): v = v.get(k) if isinstance(v, dict) else None
+print(v if v is not None else "")' "$1" "$tmp" 2>/dev/null || true
   fi
   rm -f "$tmp"
 }
@@ -102,12 +106,14 @@ open_pane() {
   say "Opened a Revyl pane beside this one: revyl-rex $*"
 }
 
-# Opens a new Rex window named TITLE running revyl-rex ARGS, beside the agent's window.
+# Opens a new Rex window named TITLE running revyl-rex ARGS, beside the agent's window. Rex.app
+# keeps showing its current tab when a command opens one, so the new tab must not become the
+# session's active window, or the panes would draw over the tab Rex shows.
 open_window() {
   in_rex || die "not in a Rex pane. Run 'revyl-rex $*' in a pane yourself."
   rex="$(rex_cmd)" || die "the rex command is missing"
   title="$1"; shift
-  out="$("$rex" window new ${REX_SESSION:+-s "$REX_SESSION"} --cwd "$PWD" "$title" -- "$bin_dir/revyl-rex" "$@" 2>&1)" ||
+  out="$("$rex" window new ${REX_SESSION:+-s "$REX_SESSION"} --focus=false --cwd "$PWD" "$title" -- "$bin_dir/revyl-rex" "$@" 2>&1)" ||
     die "could not open the window: $out"
   say "Opened $title in a new Rex window."
 }
@@ -168,6 +174,9 @@ view_device() {
 
 view_computer() {
   id="$1"
+  # A persistent Mac's screen belongs to its current run, which has an ID of its own.
+  run="$(revyl computer get "$id" --json 2>/dev/null | json_field persistent.run_session_id)"
+  [ -n "$run" ] && id="$run"
   if p="$(pane_bin)"; then exec "$p" --computer "$id"; fi
   exec revyl computer view "$id" --terminal
 }

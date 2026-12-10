@@ -97,7 +97,7 @@ local function pane(ctx, args, opts)
       layout = { block = block },
     }
   else
-    result, err = rex.session.new_window{ layout = { block = block }, window_label = opts.label or "Revyl" }
+    result, err = rex.session.new_window{ layout = { block = block }, window_label = opts.label or "Revyl", focus = false }
   end
   check(result, err)
   return { block_id = result.block_ids and result.block_ids[1] }
