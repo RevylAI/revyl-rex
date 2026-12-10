@@ -2,10 +2,10 @@
 
 A Revyl cloud iPhone, Android device or cloud Mac, live and touchable in a [Rex](https://www.superlogical.com/rex) pane beside your agent.
 
-- **Live pane.** The device's video plays over a Rex pane. Click to tap, drag to swipe, scroll to scroll, `i` to type (Esc stops), `h` home, `r` reconnect, `q` quit. Quitting the pane leaves the device running.
+- **Live pane.** The session opens in Revyl's own workspace view over a Rex pane, the same view the Revyl app shows in ChatGPT and Claude: the live device and its controls, then the recording once the session ends. Sign in to Revyl in the pane once. `s` switches to the bare stream, which needs no sign-in (click to tap, drag to swipe, `i` to type, `h` home); `REVYL_REX_VIEW=stream` starts there. Quitting the pane leaves the device running.
 - **Actions and keys.** Shift-Cmd-R, then `r` picker, `i` cloud iPhone, `a` Android, `m` cloud Mac, `v` view a running session, `d` `revyl dev` for this folder, `p` the session replay, `t` Atlas, `s` stop everything revyl-rex started. Every action is also in the Rex command palette.
 - **Dev loop.** `revyl-rex dev` attaches the focused folder's `revyl dev` loop to the device in the pane, so a saved edit hot-reloads (Expo, React Native) or rebuilds (`revyl dev rebuild`) where you can see it.
-- **Replay and Atlas.** `revyl-rex replay [ID] [--public]` opens the session's replay and step list, and `revyl-rex atlas [ID]` opens the app's Atlas filtered to that session, each in a new Rex window (`revyl-rex web URL` opens any page). The web pane keeps its own sign-in; `r` reload, `b` back, `o` open in browser, `q` quit.
+- **Replay and Atlas.** `revyl-rex replay [ID] [--public]` opens the session's recording, and `revyl-rex atlas [ID]` opens the app's Atlas filtered to that session, each in a new Rex window and in the same workspace view (`revyl-rex web URL` opens any page). The web pane keeps its own sign-in; `r` reload, `b` back, `o` open in browser, `q` quit.
 - **Agent skill.** `skills/revyl-rex/SKILL.md` teaches Claude Code, Codex and other agents to open a device beside them, run the dev loop and verify changes on the device. `revyl-rex mcp claude|codex` adds Revyl's hosted MCP server.
 
 ## Install
@@ -44,7 +44,7 @@ require("revyl-rex").setup{
 
 ## How it works
 
-`bin/revyl-rex` wraps the Revyl CLI (`revyl device start`, `revyl computer`, `revyl dev attach`) and records what it started in `~/.local/state/revyl-rex/sessions`, so `revyl-rex stop` never touches other people's sessions. `pane/` is a small Swift program that runs in the pane's terminal: it opens a borderless, non-activating window over the pane, plays the session's WebRTC stream in a WebView and sends clicks and keys to Revyl's device API. It tracks the pane through Rex's `session.view` layout. Without Swift the pane falls back to `revyl device view --terminal`.
+`bin/revyl-rex` wraps the Revyl CLI (`revyl device start`, `revyl computer`, `revyl dev attach`) and records what it started in `~/.local/state/revyl-rex/sessions`, so `revyl-rex stop` never touches other people's sessions. `pane/` is a small Swift program that runs in the pane's terminal: it opens a borderless window over the pane and loads the session's workspace page (`app.revyl.ai/workspace/sessions/ID`) in a WebView with its own sign-in. The bare stream view plays the session's WebRTC stream instead and sends clicks and keys to Revyl's device API. It tracks the pane through Rex's `session.view` layout. Without Swift the pane falls back to `revyl device view --terminal`.
 
 The overlay-window approach follows [rexweb](https://github.com/acoyfellow/rexweb) (MIT) and [duorex](https://github.com/tornikegomareli/duorex) (MIT).
 

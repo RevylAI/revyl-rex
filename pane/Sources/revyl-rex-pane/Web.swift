@@ -20,6 +20,8 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
 
     let url: URL
     let title: String
+    /// The pane's arguments when it shows a session, so `s` can switch to the bare stream.
+    let stream: [String]?
     let pane: Pane
     let rex: RexHost?
     let panel: NSPanel
@@ -28,14 +30,18 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
     var state = "loading"
     var quitting = false
 
-    init(url: URL, title: String) throws {
+    init(url: URL, title: String, stream: [String]? = nil) throws {
         self.url = url
         self.title = title
+        self.stream = stream
         pane = try Pane()
         rex = RexHost()
         let config = WKWebViewConfiguration()
         config.websiteDataStore = WKWebsiteDataStore(forIdentifier: Self.store)
         config.mediaTypesRequiringUserActionForPlayback = []
+        // Revyl's player takes Safari's playback path only for a Safari user agent; without it
+        // Android's stream never shows its first frame.
+        config.applicationNameForUserAgent = "Version/26.0 Safari/605.1.15"
         web = WKWebView(frame: .zero, configuration: config)
         panel = WebPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 600), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
@@ -70,7 +76,8 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        state = webView.url?.path.hasPrefix("/login") == true ? "Sign in to Revyl in this pane, once." : "ready"
+        let signIn = stream == nil ? "Sign in to Revyl in this pane, once." : "Sign in to Revyl in this pane once, or press s for the stream only."
+        state = webView.url?.path.hasPrefix("/login") == true ? signIn : "ready"
         pane.status(state == "ready" ? "idle" : "attention", title)
         redraw()
     }
@@ -81,7 +88,9 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let target = navigationAction.request.url { webView.load(URLRequest(url: target)) }
+        if let target = navigationAction.request.url {
+            if stream != nil, target.scheme == "https" { NSWorkspace.shared.open(target) } else { webView.load(URLRequest(url: target)) }
+        }
         return nil
     }
 
@@ -92,14 +101,35 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         case "q": quit()
         case "r": web.reload()
         case "b": web.goBack()
-        case "o": if let current = web.url { NSWorkspace.shared.open(current) }
+        case "o": if let current = web.url { NSWorkspace.shared.open(Self.dashboardURL(current)) }
+        case "s": if stream != nil { switchToStream() }
         default: break
         }
     }
 
+    /// The dashboard page behind a workspace page, which is its chromeless copy.
+    static func dashboardURL(_ url: URL) -> URL {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false), parts.path.hasPrefix("/workspace/") else { return url }
+        parts.path.removeFirst("/workspace".count)
+        return parts.url ?? url
+    }
+
+    func switchToStream() {
+        guard let stream else { return }
+        panel.orderOut(nil)
+        rex?.stop()
+        pane.restore()
+        setenv("REVYL_REX_VIEW", "stream", 1)
+        let path = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        var cargs = ([path] + stream).map { strdup($0) } + [nil]
+        execv(path, &cargs)
+        fail("could not switch to the stream view")
+    }
+
     func redraw() {
         let lines = state == "ready" ? [] : ["", title, "", state == "loading" ? "Loading…" : state]
-        pane.draw(lines: lines, status: "\(title) · r reload · b back · o open in browser · q quit")
+        let keys = stream == nil ? "r reload · b back · o open in browser · q quit" : "s stream only · r reload · b back · o open in browser · q quit"
+        pane.draw(lines: lines, status: "\(title) · \(keys)")
     }
 
     func follow() {
@@ -131,3 +161,4 @@ final class WebApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUID
         exit(0)
     }
 }
+

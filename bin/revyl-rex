@@ -2,7 +2,7 @@
 # revyl-rex: a Revyl cloud iPhone, Android device or Mac in a Rex pane, beside your agent.
 set -eu
 
-VERSION=0.1.1
+VERSION=0.1.2
 MCP_URL=https://backend.revyl.ai/api/v1/mcp
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/revyl-rex"
 sessions="$state_dir/sessions"
@@ -21,7 +21,7 @@ revyl-rex: a Revyl cloud device in a Rex pane, beside your agent.
   revyl-rex view [SESSION_ID]      show a running device here (default: the newest one revyl-rex started)
   revyl-rex view --computer ID     show a running cloud Mac here
   revyl-rex dev [-- FLAGS]         attach this folder's 'revyl dev' loop to the revyl-rex device and run it
-  revyl-rex replay [ID] [--public] open the session's replay and step list in a new Rex window
+  revyl-rex replay [ID] [--public] open the session's recording in a new Rex window
   revyl-rex atlas [ID]             open the app's Atlas in a new Rex window, filtered to that session
   revyl-rex web URL [TITLE]        show a Revyl web page in this pane
   revyl-rex list                   the devices and Macs revyl-rex started, and their state
@@ -138,7 +138,7 @@ cmd_replay() {
   if [ -n "$public" ]; then
     url="$(revyl session share "$id" --expires 24h --json | json_field shareable_link)"
   else
-    url="$(revyl device report --session-id "$id" --json --no-steps | json_field report_url)"
+    url="${REVYL_APP_URL:-https://app.revyl.ai}/workspace/sessions/$id"
   fi
   [ -n "$url" ] || die "no replay for session $id yet"
   show_web "$url" "Session replay"
@@ -157,7 +157,7 @@ cmd_atlas() {
     say "session $id has no app, so Atlas shows the whole app map"
   fi
   base="${REVYL_APP_URL:-https://app.revyl.ai}"
-  show_web "$base/apps/$app/atlas?branchId=all&view=grid${report:+&reportId=$report}" "Atlas"
+  show_web "$base/workspace/apps/$app/atlas?branchId=all${report:+&reportId=$report}" "Atlas"
 }
 
 view_device() {

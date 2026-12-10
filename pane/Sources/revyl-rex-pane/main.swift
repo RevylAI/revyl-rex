@@ -1,15 +1,18 @@
 import AppKit
 
-let version = "0.1.1"
+let version = "0.1.2"
 
 let usage = """
 usage: revyl-rex-pane --session SESSION_ID     a cloud iPhone or Android device session
        revyl-rex-pane --computer COMPUTER_ID   a cloud Mac
        revyl-rex-pane --url URL [--title TITLE] a Revyl web page, such as a session replay or Atlas
 
-Plays the device's live stream over this Rex pane. Click to tap, drag to swipe, scroll to
-scroll. In the pane: i types into the device (Esc stops), h goes home, r reconnects the
-stream, q quits. The device keeps running after you quit; stop it with 'revyl-rex stop'.
+Shows the session in Revyl's own workspace view over this Rex pane: the live device and its
+controls, and the recording once the session ends. Sign in to Revyl in the pane once. In the
+pane: s switches to the bare stream (no sign-in), r reloads, b goes back, o opens the page
+in your browser, q quits. REVYL_REX_VIEW=stream starts with the bare stream, where a click
+taps, a drag swipes, i types (Esc stops), h goes home and r reconnects. The device keeps
+running after you quit; stop it with 'revyl-rex stop'.
 """
 
 func fail(_ message: String) -> Never {
@@ -17,19 +20,31 @@ func fail(_ message: String) -> Never {
     exit(1)
 }
 
+func runWeb(_ url: URL, title: String, stream: [String]? = nil) -> Never {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let delegate = MainActor.assumeIsolated { () -> WebApp in
+        do { return try WebApp(url: url, title: title, stream: stream) } catch { fail(error.localizedDescription) }
+    }
+    app.delegate = delegate
+    app.run()
+    exit(0)
+}
+
 var arguments = Array(CommandLine.arguments.dropFirst())
 if arguments.first == "--version" || arguments.first == "version" { print(version); exit(0) }
 if arguments.first == "--url" {
     guard arguments.count == 2 || (arguments.count == 4 && arguments[2] == "--title"),
           let url = URL(string: arguments[1]), url.scheme == "https" else { print(usage); exit(2) }
-    let title = arguments.count == 4 ? arguments[3] : "Revyl"
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    let delegate = MainActor.assumeIsolated { () -> WebApp in
-        do { return try WebApp(url: url, title: title) } catch { fail(error.localizedDescription) }
-    }
-    app.delegate = delegate
-    app.run()
+    runWeb(url, title: arguments.count == 4 ? arguments[3] : "Revyl")
+}
+if arguments.count == 2, ["--session", "--computer"].contains(arguments[0]),
+   ProcessInfo.processInfo.environment["REVYL_REX_VIEW"] != "stream" {
+    guard let id = UUID(uuidString: arguments[1]) else { fail("not a session ID: \(arguments[1])") }
+    let configured = ProcessInfo.processInfo.environment["REVYL_APP_URL"].flatMap { URL(string: $0) }
+    let base = configured?.scheme == "https" ? configured! : URL(string: "https://app.revyl.ai")!
+    let url = base.appendingPathComponent("workspace/sessions/\(id.uuidString.lowercased())")
+    runWeb(url, title: arguments[0] == "--computer" ? "Revyl Mac" : "Revyl", stream: arguments)
 }
 guard arguments.count == 2, ["--session", "--computer"].contains(arguments[0]) else { print(usage); exit(arguments.first == "--help" ? 0 : 2) }
 let kind: Target.Kind = arguments[0] == "--computer" ? .computer : .device

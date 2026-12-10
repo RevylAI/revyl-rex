@@ -71,7 +71,7 @@ Once a change is verified, show the person the evidence without leaving Rex:
 
 ```sh
 revyl device validation "The Get started button is fully visible" -s <session-id>
-revyl-rex replay <session-id>   # a new Rex window: the session's recording and step list
+revyl-rex replay <session-id>   # a new Rex window: the session's recording
 revyl-rex atlas <session-id>    # a new Rex window: the app's Atlas, filtered to this session's screens
 ```
 
