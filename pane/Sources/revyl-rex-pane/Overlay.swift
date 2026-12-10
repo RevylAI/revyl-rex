@@ -7,6 +7,11 @@ final class Overlay: NSObject, WKScriptMessageHandlerWithReply, WKScriptMessageH
     let panel: NSPanel
     let web: WKWebView
     let input: InputView
+    let frameView = FrameView()
+    let cutout = NSView()
+    var style = DeviceStyle.plain
+    var title = "" { didSet { frameView.title = title } }
+    var live = false { didSet { frameView.live = live } }
     var whepURL: URL?
     var iceServers: [[String: Any]] = []
     var onVideo: ((CGSize) -> Void)?
@@ -15,6 +20,8 @@ final class Overlay: NSObject, WKScriptMessageHandlerWithReply, WKScriptMessageH
     private(set) var videoSize = CGSize.zero
     private var loaded = false
     private var playWhenLoaded = false
+    private var layout = DeviceLayout()
+    private var shape = ""
 
     override init() {
         let config = WKWebViewConfiguration()
@@ -38,9 +45,12 @@ final class Overlay: NSObject, WKScriptMessageHandlerWithReply, WKScriptMessageH
         let root = NSView()
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.clear.cgColor
-        web.autoresizingMask = [.width, .height]
-        input.autoresizingMask = [.width, .height]
+        cutout.wantsLayer = true
+        cutout.layer?.backgroundColor = NSColor.black.cgColor
+        cutout.isHidden = true
+        root.addSubview(frameView)
         root.addSubview(web)
+        root.addSubview(cutout)
         root.addSubview(input)
         panel.contentView = root
         input.contentRect = { [weak self] in self?.contentRect ?? .zero }
@@ -50,6 +60,7 @@ final class Overlay: NSObject, WKScriptMessageHandlerWithReply, WKScriptMessageH
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         loaded = true
         debug("page loaded")
+        applyShape()
         if playWhenLoaded { playWhenLoaded = false; play() }
     }
 
@@ -71,12 +82,53 @@ final class Overlay: NSObject, WKScriptMessageHandlerWithReply, WKScriptMessageH
 
     func place(_ frame: NSRect) {
         if panel.frame != frame { panel.setFrame(frame, display: true) }
-        web.frame = panel.contentView?.bounds ?? .zero
-        input.frame = web.frame
+        let bounds = panel.contentView?.bounds ?? .zero
+        layout = DeviceLayout(style: style, video: videoSize, in: bounds)
+        frameView.frame = bounds
+        frameView.apply(layout, style: style)
+        let screen = layout.screen.isEmpty ? bounds : layout.screen
+        if web.frame != screen { web.frame = screen }
+        input.frame = bounds
+        placeCutout()
+        let r = layout.screenRadius
+        let radius = style == .mac ? "0 0 9px 9px" : "\(Int(r))px"
+        let next = layout.screen.isEmpty ? "contain|0" : "cover|\(radius)"
+        if next != shape { shape = next; applyShape() }
     }
 
-    /// Where the video is drawn in the view (object-fit: contain), in view points from the bottom left.
+    /// The Dynamic Island or punch-hole camera, drawn over the top of the stream as on the device.
+    private func placeCutout() {
+        let s = layout.screen
+        let w = s.width
+        guard !s.isEmpty, videoSize.height / max(videoSize.width, 1) > 2 else { cutout.isHidden = true; return }
+        let rect: CGRect
+        switch style {
+        case .iphone:
+            let size = CGSize(width: (0.29 * w).rounded(), height: (0.087 * w).rounded())
+            rect = CGRect(x: (s.midX - size.width / 2).rounded(), y: (s.maxY - 0.026 * w - size.height).rounded(), width: size.width, height: size.height)
+        case .android:
+            let d = (0.034 * w).rounded()
+            rect = CGRect(x: (s.midX - d / 2).rounded(), y: (s.maxY - 0.03 * w - d).rounded(), width: d, height: d)
+        case .mac, .plain:
+            cutout.isHidden = true
+            return
+        }
+        if cutout.frame != rect {
+            cutout.frame = rect
+            cutout.layer?.cornerRadius = rect.height / 2
+        }
+        cutout.isHidden = false
+    }
+
+    private func applyShape() {
+        guard loaded, !shape.isEmpty else { return }
+        let parts = shape.split(separator: "|").map(String.init)
+        web.evaluateJavaScript("shape('\(parts[0])', '\(parts[1])')", completionHandler: nil)
+    }
+
+    /// Where the video is drawn in the input view, in view points from the bottom left.
     var contentRect: CGRect {
+        if !layout.screen.isEmpty { return layout.screen }
         let bounds = input.bounds
         guard videoSize.width > 0, videoSize.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
         let scale = min(bounds.width / videoSize.width, bounds.height / videoSize.height)
@@ -116,6 +168,7 @@ final class Overlay: NSObject, WKScriptMessageHandlerWithReply, WKScriptMessageH
     const v = document.getElementById('v');
     let pc = null;
     function post(m){ try { window.webkit.messageHandlers.status.postMessage(m) } catch(e) {} }
+    function shape(fit, r){ v.style.objectFit = fit; v.style.borderRadius = r }
     function size(){ if (v.videoWidth) post({video:[v.videoWidth, v.videoHeight]}) }
     v.addEventListener('loadedmetadata', size);
     v.addEventListener('resize', size);
@@ -190,7 +243,7 @@ final class InputView: NSView {
         let end = convert(event.locationInWindow, from: nil)
         guard let a = fraction(start) else { return }
         if hypot(end.x - start.x, end.y - start.y) < 6 {
-            mark(at: start)
+            ripple(at: start)
             onGesture?(.tap(a))
         } else {
             let r = contentRect()
@@ -217,15 +270,34 @@ final class InputView: NSView {
         onGesture?(.scroll(f, w.total < 0 ? "down" : "up", steps))
     }
 
-    /// A ring where a tap landed, which fades out.
-    private func mark(at p: CGPoint) {
+    /// A soft ring that spreads out from where a tap landed, like a touch on the device.
+    private func ripple(at p: CGPoint) {
         wantsLayer = true
         let ring = CAShapeLayer()
-        ring.path = CGPath(ellipseIn: CGRect(x: p.x - 14, y: p.y - 14, width: 28, height: 28), transform: nil)
-        ring.fillColor = NSColor(calibratedRed: 0.55, green: 0.45, blue: 1, alpha: 0.25).cgColor
-        ring.strokeColor = NSColor(calibratedRed: 0.55, green: 0.45, blue: 1, alpha: 0.9).cgColor
-        ring.lineWidth = 2
-        fade(ring)
+        let r: CGFloat = 22
+        ring.frame = CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)
+        ring.path = CGPath(ellipseIn: ring.bounds, transform: nil)
+        ring.fillColor = NSColor(white: 0.5, alpha: 0.3).cgColor
+        ring.strokeColor = NSColor(white: 1, alpha: 0.9).cgColor
+        ring.lineWidth = 1.5
+        ring.shadowColor = NSColor.black.cgColor
+        ring.shadowOpacity = 0.35
+        ring.shadowRadius = 1.5
+        ring.shadowOffset = .zero
+        layer?.addSublayer(ring)
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.fromValue = 0.25
+        grow.toValue = 1
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        let group = CAAnimationGroup()
+        group.animations = [grow, fade]
+        group.duration = 0.45
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        ring.opacity = 0
+        ring.add(group, forKey: "ripple")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { ring.removeFromSuperlayer() }
     }
 
     private func trail(from a: CGPoint, to b: CGPoint) {

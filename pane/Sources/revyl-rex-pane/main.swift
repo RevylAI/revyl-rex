@@ -1,6 +1,6 @@
 import AppKit
 
-let version = "0.1.0"
+let version = "0.1.1"
 
 let usage = """
 usage: revyl-rex-pane --session SESSION_ID     a cloud iPhone or Android device session
@@ -76,6 +76,7 @@ final class App: NSObject, NSApplicationDelegate {
         overlay.onVideo = { [unowned self] size in target.adoptVideoSize(size); redraw() }
         overlay.onState = { [unowned self] state in
             streamState = state
+            overlay.live = state == "connected"
             if state == "connected" { pane.status("idle", "Live: \(target.title)") }
             if state == "failed" || state == "disconnected" { reconnect(after: 2) }
             redraw()
@@ -109,7 +110,12 @@ final class App: NSObject, NSApplicationDelegate {
         }
         overlay.whepURL = target.whep
         overlay.iceServers = await api.iceServers()
-        await MainActor.run { overlay.play(); redraw() }
+        await MainActor.run {
+            overlay.style = DeviceStyle(platform: target.platform)
+            overlay.title = target.title
+            overlay.play()
+            redraw()
+        }
         Task { await watch() }
     }
 
@@ -123,6 +129,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     func ended() {
         overlay.stopStream()
+        overlay.live = false
         overlay.panel.orderOut(nil)
         streamState = "ended"
         pane.status("done", "The cloud device session ended")

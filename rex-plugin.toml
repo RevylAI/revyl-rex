@@ -1,6 +1,6 @@
 id = "revyl.revyl-rex"
 name = "Revyl"
-version = "0.1.0"
+version = "0.1.1"
 description = "A Revyl cloud iPhone, Android device or Mac, live and touchable in a pane beside your agent."
 homepage = "https://revyl.com"
 license = "MIT"

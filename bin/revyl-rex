@@ -2,7 +2,7 @@
 # revyl-rex: a Revyl cloud iPhone, Android device or Mac in a Rex pane, beside your agent.
 set -eu
 
-VERSION=0.1.0
+VERSION=0.1.1
 MCP_URL=https://backend.revyl.ai/api/v1/mcp
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/revyl-rex"
 sessions="$state_dir/sessions"

@@ -110,10 +110,8 @@ final class Target {
         let model = body["device_model"] as? String ?? ""
         let os = body["os_version"] as? String ?? ""
         title = kind == .computer ? "Cloud Mac" : [model, os].filter { !$0.isEmpty }.joined(separator: " · ")
-        if let w = body["screen_width"] as? Double, let h = body["screen_height"] as? Double, w > 0, h > 0 {
-            inputSize = CGSize(width: w, height: h)
-        } else if let w = body["screen_width"] as? Int, let h = body["screen_height"] as? Int, w > 0, h > 0 {
-            inputSize = CGSize(width: w, height: h)
+        if let w = (body["screen_width"] as? NSNumber)?.doubleValue, let h = (body["screen_height"] as? NSNumber)?.doubleValue, w > 0, h > 0 {
+            inputSize = inputSpace(CGSize(width: w, height: h))
         }
         whep = (body["whep_url"] as? String).flatMap { $0.isEmpty ? nil : URL(string: $0) }
         return whep != nil && status == "running" || whep != nil && kind == .computer && !isEnded
@@ -121,7 +119,14 @@ final class Target {
 
     /// Uses the video's own size as the input space when the session reports none.
     func adoptVideoSize(_ size: CGSize) {
-        if inputSize == .zero || kind == .computer && inputSize.width < 2 { inputSize = size }
+        if inputSize.width < 2 { inputSize = inputSpace(size) }
+    }
+
+    /// A Mac takes points in its screenshot space: the screen scaled down to fit 1280x800.
+    private func inputSpace(_ screen: CGSize) -> CGSize {
+        guard kind == .computer else { return screen }
+        let scale = min(1, 1280 / screen.width, 800 / screen.height)
+        return CGSize(width: (screen.width * scale).rounded(.down), height: (screen.height * scale).rounded(.down))
     }
 
     // MARK: Input
